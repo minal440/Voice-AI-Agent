@@ -1,4 +1,4 @@
-# 🎙️ Voice-Controlled Local AI Agent
+#  Voice-Controlled Local AI Agent
 
 A voice-powered AI agent that transcribes speech, detects intent, and executes local actions.
 
