@@ -4,15 +4,14 @@ import streamlit as st
 import html
 import os
 import time
-import json
-import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 
 from stt import transcribe_audio
 from intent_agent import classify_intent
 from tools import execute_tool, unique_path
-from recorder import save_uploaded_audio, record_audio
+from recorder import save_uploaded_audio
+from tts import VOICES, synthesize_speech
 
 load_dotenv()
 
@@ -123,6 +122,12 @@ if "last_result" not in st.session_state:
 FILE_INTENTS = ["create_file", "write_code"]
 
 
+def queue_recording():
+    """Runs when the user stops recording: sends the audio to the pipeline."""
+    if st.session_state.mic:
+        st.session_state["process_audio"] = save_uploaded_audio(st.session_state.mic)
+
+
 def run_action(request: dict):
     """Executes the tool, then saves the result and updates history."""
     intent_data = request["intent_data"]
@@ -198,6 +203,24 @@ def show_result(last: dict):
         st.markdown("**Summary saved to file** ✅")
 
 
+def speak_result(last: dict, voice: str):
+    """Reads the reply aloud. The audio is made once per reply and voice, then reused."""
+    if not last["result"]["success"]:
+        return
+    if last.get("speech_voice") != voice:
+        with st.spinner("🔊 Preparing voice..."):
+            last["speech"] = synthesize_speech(last["result"].get("output", ""), voice)
+        last["speech_voice"] = voice
+    
+    speech = last["speech"]
+    if speech["success"]:
+        st.audio(speech["audio"], format="audio/wav", autoplay=True)
+        if speech["shortened"]:
+            st.caption("🔊 Reading the first part only. The full reply is above.")
+    else:
+        st.caption(f"🔇 No voice for this reply: {speech['error']}")
+
+
 # ─── Header ───────────────────────────────────────────────────────────────────
 st.markdown('<div class="header-title">🎙️ Voice AI Agent</div>', unsafe_allow_html=True)
 st.markdown('<div class="header-sub">Speak. It listens. It acts.</div>', unsafe_allow_html=True)
@@ -208,13 +231,13 @@ st.markdown("<br>", unsafe_allow_html=True)
 with st.sidebar:
     st.markdown("## ⚙️ Settings")
     
-    # Recording duration slider
-    recording_duration = st.slider(
-        "Recording Duration (seconds)", 
-        min_value=3, 
-        max_value=15, 
-        value=5
+    # Spoken replies
+    speak_replies = st.toggle(
+        "Speak replies aloud",
+        value=True,
+        help="Reads the start of each reply aloud. English only."
     )
+    voice = st.selectbox("Voice", VOICES, format_func=str.title, disabled=not speak_replies)
     
     # Confirmation toggle (Human-in-the-Loop bonus feature)
     require_confirmation = st.toggle(
@@ -270,30 +293,15 @@ with col_input:
     # Tabs for microphone vs file upload
     tab_mic, tab_upload, tab_text = st.tabs(["🎙️ Microphone", "📂 Upload Audio", "⌨️ Type Text"])
     
-    audio_file_path = None
-    transcription_text = None
-    
     # --- Microphone Tab ---
     with tab_mic:
-        st.markdown("Click the button and speak clearly.")
-        
-        col_btn, col_info = st.columns([1, 1])
-        with col_btn:
-            if st.button("⏺️ Start Recording", use_container_width=True, type="primary"):
-                with st.spinner(f"🎙️ Recording for {recording_duration} seconds... SPEAK NOW!"):
-                    try:
-                        audio_file_path = record_audio(duration=recording_duration)
-                        st.session_state["last_audio"] = audio_file_path
-                        st.success("✅ Recording complete!")
-                    except Exception as e:
-                        st.error(f"❌ Microphone error: {str(e)}")
-                        st.info("💡 Try the 'Upload Audio' tab instead, or check your microphone permissions.")
-        
-        if "last_audio" in st.session_state and st.session_state["last_audio"]:
-            st.audio(st.session_state["last_audio"])
-            if st.button("🚀 Process Recording", use_container_width=True):
-                audio_file_path = st.session_state["last_audio"]
-                st.session_state["process_audio"] = audio_file_path
+        st.markdown("Click the mic, speak, then click again to stop. It runs automatically.")
+        st.audio_input(
+            "Record a command",
+            key="mic",
+            on_change=queue_recording,
+            label_visibility="collapsed"
+        )
     
     # --- File Upload Tab ---
     with tab_upload:
@@ -306,7 +314,7 @@ with col_input:
         
         if uploaded_file:
             st.audio(uploaded_file)
-            if st.button("🚀 Process Upload", use_container_width=True, type="primary"):
+            if st.button("🚀 Process Upload", width="stretch", type="primary"):
                 saved_path = save_uploaded_audio(uploaded_file)
                 st.session_state["process_audio"] = saved_path
     
@@ -319,7 +327,7 @@ with col_input:
             height=100,
             label_visibility="collapsed"
         )
-        if st.button("🚀 Process Text", use_container_width=True, type="primary"):
+        if st.button("🚀 Process Text", width="stretch", type="primary"):
             if text_input.strip():
                 st.session_state["process_text"] = text_input.strip()
             else:
@@ -346,6 +354,7 @@ with col_results:
         if process_audio:
             with st.spinner("🔄 Transcribing audio..."):
                 stt_result = transcribe_audio(process_audio)
+            os.remove(process_audio)  # The recording is no longer needed
             if not stt_result["success"]:
                 error = f"❌ Transcription failed: {stt_result.get('error')}"
             elif not stt_result["text"].strip():
@@ -392,9 +401,9 @@ with col_results:
         
         col_yes, col_no = st.columns(2)
         with col_yes:
-            confirmed = st.button("✅ Yes, proceed", use_container_width=True, type="primary")
+            confirmed = st.button("✅ Yes, proceed", width="stretch", type="primary")
         with col_no:
-            cancelled = st.button("❌ Cancel", use_container_width=True)
+            cancelled = st.button("❌ Cancel", width="stretch")
         
         if confirmed:
             with st.spinner("⚙️ Executing action..."):
@@ -409,6 +418,8 @@ with col_results:
     elif st.session_state.last_result:
         show_request(st.session_state.last_result)
         show_result(st.session_state.last_result)
+        if speak_replies:
+            speak_result(st.session_state.last_result, voice)
     
     else:
         # Empty state — show instructions
@@ -446,4 +457,4 @@ if st.session_state.history:
             "File": item.get("filename") or "—"
         })
     
-    st.dataframe(history_data, use_container_width=True, hide_index=True)
+    st.dataframe(history_data, width="stretch", hide_index=True)
