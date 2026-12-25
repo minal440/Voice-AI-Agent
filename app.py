@@ -1,6 +1,7 @@
 # app.py — Main Streamlit UI for the Voice AI Agent
 
 import streamlit as st
+import html
 import os
 import time
 import json
@@ -10,7 +11,7 @@ from dotenv import load_dotenv
 
 from stt import transcribe_audio
 from intent_agent import classify_intent
-from tools import execute_tool
+from tools import execute_tool, unique_path
 from recorder import save_uploaded_audio, record_audio
 
 load_dotenv()
@@ -112,6 +113,90 @@ if "chat_history" not in st.session_state:
 if "pending_confirmation" not in st.session_state:
     st.session_state.pending_confirmation = None  # For human-in-the-loop
 
+if "last_result" not in st.session_state:
+    st.session_state.last_result = None  # Latest result, kept so it survives reruns
+
+
+# ─── Pipeline Helpers ─────────────────────────────────────────────────────────
+# Streamlit reruns this whole script on every click, so anything that must still be
+# there after a click (a pending action, a result) is kept in st.session_state.
+FILE_INTENTS = ["create_file", "write_code"]
+
+
+def run_action(request: dict):
+    """Executes the tool, then saves the result and updates history."""
+    intent_data = request["intent_data"]
+    intent = intent_data.get("intent", "general_chat")
+    transcription = request["transcription"]
+    
+    result = execute_tool(intent_data, transcription, st.session_state.chat_history)
+    
+    st.session_state.last_result = {**request, "result": result}
+    st.session_state.history.append({
+        "transcription": transcription,
+        "intent": intent,
+        "action": result.get("action", ""),
+        "output": result.get("output", ""),
+        "filename": result.get("filename"),
+        "timestamp": time.strftime("%H:%M:%S")
+    })
+    
+    # Update chat history for memory
+    if intent == "general_chat" and result["success"]:
+        st.session_state.chat_history.append({"role": "user", "content": transcription})
+        st.session_state.chat_history.append({"role": "assistant", "content": result.get("output", "")})
+
+
+def show_request(request: dict):
+    """Shows Step 1 (transcription) and Step 2 (intent)."""
+    st.markdown('<div class="step-label">Step 1 — Speech to Text</div>', unsafe_allow_html=True)
+    icon = "💬" if request["from_audio"] else "⌨️"
+    st.markdown(f'<div class="step-content">{icon} "{html.escape(request["transcription"])}"</div>', unsafe_allow_html=True)
+    if request["from_audio"]:
+        st.caption(f"Detected language: {request['language']}")
+    else:
+        st.caption("(Text input — no transcription needed)")
+    
+    intent_data = request["intent_data"]
+    intent = html.escape(str(intent_data.get("intent", "general_chat")))
+    confidence = str(intent_data.get("confidence") or "medium")
+    description = html.escape(str(intent_data.get("description") or ""))
+    
+    st.markdown('<div class="step-label">Step 2 — Intent Detection</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="intent-badge intent-{intent}">{intent.replace("_", " ").title()}</div>',
+        unsafe_allow_html=True
+    )
+    st.markdown(f'<div class="step-content" style="margin-top:10px">{description}</div>', unsafe_allow_html=True)
+    with st.expander("🔍 Full Intent Analysis"):
+        st.json(intent_data)
+    confidence_colors = {"high": "🟢", "medium": "🟡", "low": "🔴"}
+    st.caption(f"Confidence: {confidence_colors.get(confidence, '⚪')} {confidence.title()}")
+
+
+def show_result(last: dict):
+    """Shows Step 3 (action taken) and Step 4 (output)."""
+    result = last["result"]
+    intent = last["intent_data"].get("intent")
+    
+    st.markdown('<div class="step-label">Step 3 — Tool Execution</div>', unsafe_allow_html=True)
+    if not result["success"]:
+        st.error(result.get("output", "❌ Execution failed"))
+        return
+    st.markdown(f"⚡ Action: **{result.get('action', 'Unknown Action')}**")
+    if result.get("filename"):
+        st.markdown(f"📁 File: `output/{result['filename']}`")
+    
+    st.markdown('<div class="step-label">Step 4 — Output</div>', unsafe_allow_html=True)
+    st.markdown(result.get("output", "No output"))
+    
+    file_content = result.get("file_content")
+    if file_content and intent == "write_code":
+        st.markdown("**Generated Code:**")
+        st.code(file_content, language=(last["intent_data"].get("language") or "python").lower())
+    elif file_content and intent == "summarize":
+        st.markdown("**Summary saved to file** ✅")
+
 
 # ─── Header ───────────────────────────────────────────────────────────────────
 st.markdown('<div class="header-title">🎙️ Voice AI Agent</div>', unsafe_allow_html=True)
@@ -162,12 +247,13 @@ with st.sidebar:
             st.markdown(
                 f'<div class="history-item">#{len(st.session_state.history)-i} '
                 f'<b>{item["intent"].replace("_", " ").title()}</b><br>'
-                f'{item["transcription"][:50]}...</div>',
+                f'{html.escape(item["transcription"][:50])}...</div>',
                 unsafe_allow_html=True
             )
         if st.button("🗑️ Clear History"):
             st.session_state.history = []
             st.session_state.chat_history = []
+            st.session_state.last_result = None
             st.rerun()
     else:
         st.caption("No interactions yet")
@@ -249,169 +335,80 @@ with col_results:
     process_text = st.session_state.pop("process_text", None)
     
     if process_audio or process_text:
+        # A new request replaces whatever was on screen before
+        st.session_state.pending_confirmation = None
+        st.session_state.last_result = None
         
-        # ── Step 1: Transcription ──────────────────────────────────
-        with st.container():
-            st.markdown('<div class="result-card">', unsafe_allow_html=True)
-            st.markdown('<div class="step-label">Step 1 — Speech to Text</div>', unsafe_allow_html=True)
-            
-            if process_audio:
-                with st.spinner("🔄 Transcribing audio..."):
-                    stt_result = transcribe_audio(process_audio)
-                    
-                if stt_result["success"]:
-                    transcription = stt_result["text"]
-                    st.markdown(f'<div class="step-content">💬 "{transcription}"</div>', unsafe_allow_html=True)
-                    if stt_result.get("language"):
-                        st.caption(f"Detected language: {stt_result['language']}")
-                else:
-                    st.error(f"❌ Transcription failed: {stt_result.get('error')}")
-                    transcription = None
+        transcription = process_text
+        language = None
+        error = None
+        
+        if process_audio:
+            with st.spinner("🔄 Transcribing audio..."):
+                stt_result = transcribe_audio(process_audio)
+            if not stt_result["success"]:
+                error = f"❌ Transcription failed: {stt_result.get('error')}"
+            elif not stt_result["text"].strip():
+                error = "❌ No speech detected. Please try again."
             else:
-                transcription = process_text
-                st.markdown(f'<div class="step-content">⌨️ "{transcription}"</div>', unsafe_allow_html=True)
-                st.caption("(Text input — no transcription needed)")
-            
-            st.markdown('</div>', unsafe_allow_html=True)
+                transcription = stt_result["text"].strip()
+                language = stt_result.get("language")
         
-        # ── Step 2: Intent Classification ─────────────────────────
-        if transcription:
-            with st.container():
-                st.markdown('<div class="result-card">', unsafe_allow_html=True)
-                st.markdown('<div class="step-label">Step 2 — Intent Detection</div>', unsafe_allow_html=True)
-                
-                with st.spinner("🧠 Analyzing intent..."):
-                    intent_data = classify_intent(transcription)
-                
-                if intent_data.get("success"):
-                    intent = intent_data.get("intent", "general_chat")
-                    confidence = intent_data.get("confidence", "medium")
-                    description = intent_data.get("description", "")
-                    
-                    intent_label = intent.replace("_", " ").title()
-                    st.markdown(
-                        f'<div class="intent-badge intent-{intent}">{intent_label}</div>',
-                        unsafe_allow_html=True
-                    )
-                    st.markdown(f'<div class="step-content" style="margin-top:10px">{description}</div>', unsafe_allow_html=True)
-                    
-                    # Show intent details in expander
-                    with st.expander("🔍 Full Intent Analysis"):
-                        st.json(intent_data)
-                    
-                    confidence_colors = {"high": "🟢", "medium": "🟡", "low": "🔴"}
-                    st.caption(f"Confidence: {confidence_colors.get(confidence, '⚪')} {confidence.title()}")
-                else:
-                    st.error("❌ Intent classification failed")
-                    intent_data = {"intent": "general_chat"}
-                
-                st.markdown('</div>', unsafe_allow_html=True)
-            
-            # ── Human-in-the-Loop Confirmation ────────────────────
-            intent = intent_data.get("intent", "general_chat")
-            file_intents = ["create_file", "write_code"]
-            
-            proceed = True  # Default: proceed without confirmation
-            
-            if require_confirmation and intent in file_intents:
-                with st.container():
-                    st.markdown('<div class="result-card">', unsafe_allow_html=True)
-                    st.markdown('<div class="step-label">Step 2.5 — Confirmation Required</div>', unsafe_allow_html=True)
-                    
-                    filename = intent_data.get("filename", "a new file")
-                    st.markdown(f'<div class="step-content">🔒 This will <b>{intent.replace("_", " ")}</b>: <code>{filename}</code><br>Do you want to proceed?</div>', unsafe_allow_html=True)
-                    
-                    col_yes, col_no = st.columns(2)
-                    with col_yes:
-                        confirmed = st.button("✅ Yes, proceed", use_container_width=True, type="primary")
-                    with col_no:
-                        cancelled = st.button("❌ Cancel", use_container_width=True)
-                    
-                    if cancelled:
-                        proceed = False
-                        st.warning("⚠️ Action cancelled by user.")
-                    elif not confirmed:
-                        proceed = False
-                        st.info("👆 Click 'Yes, proceed' to execute the action.")
-                    
-                    st.markdown('</div>', unsafe_allow_html=True)
-            
-            # ── Step 3: Tool Execution ─────────────────────────────
-            if proceed and (not require_confirmation or intent not in file_intents or 
-                           st.session_state.get("_confirmed")):
-                
-                # For non-file intents, always execute
-                if intent not in file_intents or not require_confirmation:
-                    with st.container():
-                        st.markdown('<div class="result-card">', unsafe_allow_html=True)
-                        st.markdown('<div class="step-label">Step 3 — Tool Execution</div>', unsafe_allow_html=True)
-                        
-                        with st.spinner("⚙️ Executing action..."):
-                            result = execute_tool(
-                                intent_data, 
-                                transcription, 
-                                st.session_state.chat_history
-                            )
-                        
-                        if result["success"]:
-                            action_name = result.get("action", "Unknown Action")
-                            st.markdown(
-                                f'<div class="step-content">⚡ Action: <b>{action_name}</b></div>',
-                                unsafe_allow_html=True
-                            )
-                            if result.get("filename"):
-                                st.markdown(
-                                    f'<div class="step-content">📁 File: <code>output/{result["filename"]}</code></div>',
-                                    unsafe_allow_html=True
-                                )
-                        else:
-                            st.error(f"❌ Execution failed: {result.get('output')}")
-                        
-                        st.markdown('</div>', unsafe_allow_html=True)
-                    
-                    # ── Step 4: Final Output ───────────────────────────────
-                    with st.container():
-                        st.markdown('<div class="result-card">', unsafe_allow_html=True)
-                        st.markdown('<div class="step-label">Step 4 — Output</div>', unsafe_allow_html=True)
-                        
-                        output_text = result.get("output", "No output")
-                        st.markdown(f'<div class="step-content">{output_text}</div>', unsafe_allow_html=True)
-                        
-                        # Show generated code or file content
-                        file_content = result.get("file_content")
-                        if file_content and intent == "write_code":
-                            st.markdown("**Generated Code:**")
-                            lang = intent_data.get("language", "python")
-                            st.code(file_content, language=lang.lower() if lang else "python")
-                        
-                        elif file_content and intent == "summarize":
-                            st.markdown("**Summary saved to file** ✅")
-                        
-                        st.markdown('</div>', unsafe_allow_html=True)
-                    
-                    # ── Save to History ────────────────────────────────────
-                    history_item = {
-                        "transcription": transcription,
-                        "intent": intent_data.get("intent", "unknown"),
-                        "action": result.get("action", ""),
-                        "output": result.get("output", ""),
-                        "filename": result.get("filename"),
-                        "timestamp": time.strftime("%H:%M:%S")
-                    }
-                    st.session_state.history.append(history_item)
-                    
-                    # Update chat history for memory
-                    if intent == "general_chat":
-                        st.session_state.chat_history.append({"role": "user", "content": transcription})
-                        st.session_state.chat_history.append({"role": "assistant", "content": result.get("output", "")})
-                    
-                    # Rerun to update sidebar file list
-                    st.rerun()
-            
-            elif proceed and intent in file_intents and require_confirmation:
-                # They clicked Yes — store confirmation and reprocess
-                # This is handled by the button logic above
-                pass
+        if not error:
+            with st.spinner("🧠 Analyzing intent..."):
+                intent_data = classify_intent(transcription)
+            if not intent_data.get("success"):
+                error = f"❌ Intent classification failed: {intent_data.get('error')}"
+        
+        if error:
+            st.error(error)
+        else:
+            request = {
+                "transcription": transcription,
+                "from_audio": bool(process_audio),
+                "language": language,
+                "intent_data": intent_data
+            }
+            if require_confirmation and intent_data.get("intent") in FILE_INTENTS:
+                # Remember the request until the user clicks Yes or Cancel
+                st.session_state.pending_confirmation = request
+            else:
+                with st.spinner("⚙️ Executing action..."):
+                    run_action(request)
+            # Rerun to draw the saved state and refresh the sidebar file list
+            st.rerun()
+    
+    elif st.session_state.pending_confirmation:
+        # ── Human-in-the-Loop Confirmation ────────────────────
+        request = st.session_state.pending_confirmation
+        show_request(request)
+        
+        intent = request["intent_data"]["intent"]
+        filename = request["intent_data"].get("filename")
+        target = f"`output/{unique_path(filename).name}`" if filename else "a new file"
+        
+        st.markdown('<div class="step-label">Step 2.5 — Confirmation Required</div>', unsafe_allow_html=True)
+        st.markdown(f"🔒 This will **{intent.replace('_', ' ')}**: {target}  \nDo you want to proceed?")
+        
+        col_yes, col_no = st.columns(2)
+        with col_yes:
+            confirmed = st.button("✅ Yes, proceed", use_container_width=True, type="primary")
+        with col_no:
+            cancelled = st.button("❌ Cancel", use_container_width=True)
+        
+        if confirmed:
+            with st.spinner("⚙️ Executing action..."):
+                run_action(request)
+            st.session_state.pending_confirmation = None
+            st.rerun()
+        elif cancelled:
+            st.session_state.pending_confirmation = None
+            st.toast("Action cancelled", icon="⚠️")
+            st.rerun()
+    
+    elif st.session_state.last_result:
+        show_request(st.session_state.last_result)
+        show_result(st.session_state.last_result)
     
     else:
         # Empty state — show instructions

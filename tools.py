@@ -20,15 +20,27 @@ def safe_filename(filename: str) -> str:
     return filename
 
 
+def unique_path(filename: str) -> Path:
+    """Returns a path in the output folder that never overwrites an existing file.
+    If notes.txt exists, returns notes_1.txt, then notes_2.txt, and so on."""
+    path = OUTPUT_DIR / safe_filename(filename)
+    stem, suffix = path.stem, path.suffix
+    counter = 1
+    while path.exists():
+        path = OUTPUT_DIR / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return path
+
+
 def tool_create_file(intent_data: dict) -> dict:
     """Creates an empty file or folder in the output directory."""
     filename = intent_data.get("filename") or "new_file.txt"
-    filename = safe_filename(filename)
-    file_path = OUTPUT_DIR / filename
+    file_path = unique_path(filename)
+    filename = file_path.name
     
     try:
         # Create the file (empty)
-        file_path.touch(exist_ok=True)
+        file_path.touch(exist_ok=False)
         
         return {
             "success": True,
@@ -63,15 +75,15 @@ def tool_write_code(intent_data: dict) -> dict:
         timestamp = datetime.now().strftime("%H%M%S")
         filename = f"generated_code_{timestamp}{ext}"
     
-    filename = safe_filename(filename)
-    file_path = OUTPUT_DIR / filename
+    file_path = unique_path(filename)
+    filename = file_path.name
     
     try:
         # Generate the code using AI
         code_content = generate_code(language, description)
         
         # Write to file
-        with open(file_path, 'w', encoding='utf-8') as f:
+        with open(file_path, 'x', encoding='utf-8') as f:
             f.write(code_content)
         
         return {

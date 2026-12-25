@@ -1,12 +1,10 @@
-# intent_agent.py — Uses LLaMA AI to understand what the user wants
+# intent_agent.py — Uses an LLM (set in config.py) to understand what the user wants
 
 import os
 import json
 import re
 from groq import Groq
-from dotenv import load_dotenv
-
-load_dotenv()
+from config import LLM_MODEL, LLM_OPTIONS
 
 # The instructions we give to the AI about how to classify intents
 SYSTEM_PROMPT = """You are an intelligent intent classification agent. 
@@ -39,19 +37,20 @@ Examples:
 
 def classify_intent(user_text: str) -> dict:
     """
-    Sends user text to LLaMA AI and gets back a structured intent classification.
+    Sends user text to the LLM and gets back a structured intent classification.
     """
     client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
     
     try:
         response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_text}
             ],
             temperature=0.1,  # Low temperature = more consistent/predictable responses
-            max_tokens=500,
+            max_tokens=2000,
+            extra_body=LLM_OPTIONS,
         )
         
         raw_response = response.choices[0].message.content.strip()
@@ -105,10 +104,11 @@ def execute_general_chat(user_text: str, chat_history: list) -> str:
     messages.append({"role": "user", "content": user_text})
     
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=LLM_MODEL,
         messages=messages,
         temperature=0.7,
-        max_tokens=1000,
+        max_tokens=3000,
+        extra_body=LLM_OPTIONS,
     )
     
     return response.choices[0].message.content
@@ -121,7 +121,7 @@ def generate_code(language: str, description: str) -> str:
     client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
     
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=LLM_MODEL,
         messages=[
             {
                 "role": "system",
@@ -136,7 +136,8 @@ def generate_code(language: str, description: str) -> str:
             }
         ],
         temperature=0.2,
-        max_tokens=2000,
+        max_tokens=6000,
+        extra_body=LLM_OPTIONS,
     )
     
     code = response.choices[0].message.content
@@ -153,7 +154,7 @@ def generate_summary(text: str) -> str:
     client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
     
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=LLM_MODEL,
         messages=[
             {
                 "role": "system",
@@ -169,7 +170,8 @@ def generate_summary(text: str) -> str:
             }
         ],
         temperature=0.3,
-        max_tokens=800,
+        max_tokens=3000,
+        extra_body=LLM_OPTIONS,
     )
     
     return response.choices[0].message.content

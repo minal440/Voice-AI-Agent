@@ -2,9 +2,7 @@
 
 import os
 from groq import Groq
-from dotenv import load_dotenv
-
-load_dotenv()
+from config import STT_MODEL
 
 def transcribe_audio(audio_file_path: str) -> dict:
     """
@@ -17,7 +15,7 @@ def transcribe_audio(audio_file_path: str) -> dict:
         with open(audio_file_path, "rb") as audio_file:
             transcription = client.audio.transcriptions.create(
                 file=(os.path.basename(audio_file_path), audio_file.read()),
-                model="whisper-large-v3",
+                model=STT_MODEL,
                 response_format="verbose_json",
             )
         
